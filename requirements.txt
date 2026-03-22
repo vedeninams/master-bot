@@ -1,0 +1,6 @@
+# Python packages this project needs
+# Install with: pip install -r requirements.txt
+
+playwright==1.49.1      # Controls a real browser (Chrome/Firefox) from Python
+python-dotenv==1.0.1    # Loads secrets from a .env file so we don't hardcode passwords
+anthropic>=0.40.0       # Anthropic's Python SDK — talk to Claude API
