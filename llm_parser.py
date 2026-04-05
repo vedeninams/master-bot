@@ -77,7 +77,7 @@ def get_client():
         # All future API calls will use this client.
 
 
-def parse_command(user_message, current_bookings=None):
+def parse_command(user_message, current_bookings=None, context_hint=None):
     """
     Send a natural language message to Claude and get back a structured command.
     
@@ -110,22 +110,45 @@ def parse_command(user_message, current_bookings=None):
     # Build the context about current bookings
     # This helps Claude match vague references like "my July appointment"
     today = datetime.now()
+
+    # Pre-calculate upcoming dates so Claude never has to do day-of-week math
+    # (LLMs are error-prone at "next Sunday" type calculations)
+    upcoming_lines = []
+    for offset in range(84):  # next 12 weeks
+        d = today + timedelta(days=offset)
+        label = ""
+        if offset == 0:
+            label = " ← TODAY"
+        elif offset == 1:
+            label = " ← tomorrow"
+        upcoming_lines.append(f"  {d.strftime('%A')}: {d.strftime('%d.%m.%Y')}{label}")
+    upcoming_calendar = "\n".join(upcoming_lines)
+
     bookings_text = "No bookings available."
     if current_bookings:
         lines = []
-        for i, b in enumerate(current_bookings):
-            lines.append(f"  [{i + 1}] {b['date_str']} at {b['time_str']} Uhr")
+        verschieben_num = 0
+        for b in current_bookings:
+            if b.get("paid", True):
+                verschieben_num += 1
+                lines.append(f"  [{verschieben_num}] {b['date_str']} at {b['time_str']} Uhr ✅ confirmed")
+            else:
+                lines.append(f"  [—] {b['date_str']} at {b['time_str']} Uhr ⏳ PENDING PAYMENT — cannot reschedule")
         bookings_text = "\n".join(lines)
             # "\n".join() combines a list of strings with newlines between them.
 
     # The SYSTEM PROMPT tells Claude what role to play and how to respond.
     # This is the most important part — it determines the quality of the output.
-    system_prompt = f"""You are a booking assistant that converts natural language requests 
+    context_section = f"\nCONVERSATION CONTEXT:\n{context_hint}\n" if context_hint else ""
+    system_prompt = f"""You are a booking assistant that converts natural language requests
 into structured JSON commands for a vabali spa booking agent.
 
 Today's date is: {today.strftime('%d.%m.%Y')} ({today.strftime('%A')})
 Current year: {today.year}
 
+UPCOMING DATES (use these exactly — do NOT recalculate):
+{upcoming_calendar}
+{context_section}
 The user's current bookings are:
 {bookings_text}
 
@@ -137,6 +160,7 @@ RULES:
 5. When the user gives an exact time like "14:00", set time_preference to "exact".
 6. When the user says "between 15:30 and 16:30", set time_preference to "between", new_time to "15:30", and new_time_end to "16:30". This means ONLY slots within this range are acceptable.
 7. Match vague booking references ("my July appointment", "the one on Sunday") to the booking list above.
+   CRITICAL: "my May booking" / "the May one" / "the slot in May" = a booking that ALREADY EXISTS in May (look it up in the list above). It is NOT a request to book something in May. The month in "my [month] booking" always describes WHERE the booking currently is, not where it should go.
 8. If you can't determine something, set it to null.
 9. For "first weekend of June", calculate the actual dates (Saturday/Sunday).
 10. Always include the year. Default to {today.year} if not specified.
@@ -254,6 +278,79 @@ For chat:
         return None
 
 
+def interpret_interrupt(user_message, context_hint=None):
+    """
+    Detect if the user wants to interrupt/stop a running task.
+
+    This is different from interpret_confirmation — the user wasn't asked
+    anything, they're just sending a message while the bot is busy.
+
+    STOP signals (clear cancellation):
+        "stop", "sotp" (typo), "wait", "hold on", "no wait",
+        "actually stop", "actually wait", "actually nevermind",
+        "nevermind", "forget it", "abort", "cancel",
+        "nein" (German), "стоп" (Russian), "warte" (German: wait),
+        "подожди" (Russian: wait), "отмена" (Russian: cancel), "oh wait"
+
+    NOT stop (these are redirects / new requests):
+        "actually lets do X instead"  → NOT stop (they're pivoting, not cancelling)
+        "actually, how about june?"   → NOT stop
+        "actually 3 people"           → NOT stop
+        "how long left?"              → NOT stop (just asking)
+        "is it working?"              → NOT stop (status check)
+        "ok fine go ahead"            → NOT stop
+        "yes do it"                   → NOT stop
+
+    KEY RULE: "actually" alone is NOT a stop word. It only means stop when
+    combined with a stop signal: "actually stop", "actually wait", "actually cancel".
+    "Actually [new request]" means they're changing their mind, NOT cancelling.
+
+    Returns:
+        "stop" or "continue"
+    """
+    client = get_client()
+    if not client:
+        return "continue"  # safe default: don't cancel if unsure
+
+    context_line = f"\nContext: {context_hint}" if context_hint else ""
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=10,
+            system=(
+                "A spa booking bot needs to know if the user wants to STOP or INTERRUPT "
+                "what it is currently doing." + context_line + "\n\n"
+                "STOP examples: 'stop', 'wait', 'hold on', 'oh wait', 'no wait', "
+                "'actually stop', 'actually wait', 'actually nevermind', "
+                "'nevermind', 'forget it', 'abort', 'cancel', "
+                "misspellings of stop (sotp, stpo), equivalents in German/Russian "
+                "('нет', 'стоп', 'подожди', 'отмена', 'warte', 'nein', 'abbrechen').\n\n"
+                "CONTINUE examples (NOT a stop — user is redirecting or asking a question): "
+                "'actually lets choose a different date', "
+                "'actually how about june?', "
+                "'actually 3 people please', "
+                "'actually lets do 15:00', "
+                "'how long does it take?', "
+                "'is it working?', "
+                "'ok go ahead', 'yes do it', 'sounds good'.\n\n"
+                "CRITICAL: 'actually' alone is NOT a stop word. "
+                "'Actually [new request/date/time/change]' = CONTINUE (they are redirecting). "
+                "Only 'actually stop', 'actually wait', 'actually cancel' = STOP.\n\n"
+                "Reply with ONLY one word: stop or continue. Nothing else."
+            ),
+            messages=[
+                {"role": "user", "content": user_message}
+            ]
+        )
+
+        answer = response.content[0].text.strip().lower()
+        return "stop" if "stop" in answer else "continue"
+
+    except Exception:
+        return "continue"  # safe default: don't cancel on API failure
+
+
 def interpret_confirmation(user_message):
     """
     Use Claude to determine if a message means "yes" or "no".
@@ -345,6 +442,140 @@ def interpret_monitor_choice(user_message):
 
     except Exception:
         return "unclear"
+
+
+def interpret_time_choice(text, available_slots):
+    """
+    Given the user's reply and a list of available time slots,
+    return the slot they want.
+
+    Understands:
+        "13:40"            → "13:40"
+        "the second one"   → second slot in the list
+        "last one"         → latest slot
+        "first after 13"   → earliest slot >= 13:00
+        "afternoon"        → first slot >= 12:00
+        "morning"          → first slot before 12:00
+        "1"                → first slot (positional)
+        "14 Uhr"           → "14:00" if available
+
+    Returns:
+        Matching slot string like "13:40", or None if unclear.
+    """
+    client = get_client()
+    if not client:
+        return None
+
+    slots_list = "\n".join(f"{i+1}. {s} Uhr" for i, s in enumerate(available_slots))
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=10,
+            system=(
+                f"The user is choosing a time slot for a spa booking. "
+                f"Available slots:\n{slots_list}\n\n"
+                "Pick the slot that best matches their reply. "
+                "Consider positional references ('the first one', 'number 2', 'last'), "
+                "time references ('after 13', 'afternoon', 'morning', '14 Uhr'), "
+                "and exact times. "
+                "Reply with ONLY the time in HH:MM format (e.g. '13:40'). "
+                "If you cannot determine a clear match, reply with 'unclear'."
+            ),
+            messages=[{"role": "user", "content": text}]
+        )
+
+        answer = response.content[0].text.strip()
+
+        # Check if the response is directly one of our slots
+        if answer in available_slots:
+            return answer
+
+        # Try to find a HH:MM pattern in the response
+        import re
+        m = re.search(r'\d{2}:\d{2}', answer)
+        if m and m.group() in available_slots:
+            return m.group()
+
+        return None
+
+    except Exception:
+        return None
+
+
+def extract_time_constraint(text):
+    """
+    Extract a time constraint from a user message that couldn't be matched to a slot.
+    e.g. "something before 19:00" → {"time": "19:00", "preference": "before"}
+         "after 2pm"              → {"time": "14:00", "preference": "after"}
+         "around 18"              → {"time": "18:00", "preference": "around"}
+         "morning"                → {"time": "12:00", "preference": "before"}
+         "I don't know"           → None
+
+    Returns a dict {"time": "HH:MM", "preference": str} or None.
+    """
+    client = get_client()
+    if not client:
+        return None
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=40,
+            system=(
+                "The user was shown a list of available time slots and said something. "
+                "Does their message express a TIME CONSTRAINT (like 'before 19:00', 'after 2pm', "
+                "'morning', 'not evening', 'early', 'around 18')? "
+                "If yes, reply with JSON: {\"time\": \"HH:MM\", \"preference\": \"before\"|\"after\"|\"around\"|\"exact\"}. "
+                "Use 24h format. 'morning'→before 12:00, 'afternoon'→after 12:00, 'evening'→after 18:00. "
+                "If the message does NOT express a time constraint, reply with: null"
+            ),
+            messages=[{"role": "user", "content": text}]
+        )
+        answer = response.content[0].text.strip()
+        if answer.lower() == "null" or not answer.startswith("{"):
+            return None
+        import re
+        m = re.search(r'\{.*\}', answer, re.DOTALL)
+        if m:
+            data = json.loads(m.group())
+            if "time" in data and "preference" in data:
+                return data
+        return None
+    except Exception:
+        return None
+
+
+def interpret_monitoring_intent(text):
+    """
+    Detect if the user wants to monitor/watch for a slot to open up.
+    e.g. "yes monitor", "check for me", "watch it", "notify me when something opens"
+         "да, мониторь" (Russian), "ja überprüf das" (German)
+
+    Returns True if they want monitoring, False otherwise.
+    """
+    client = get_client()
+    if not client:
+        return False
+
+    try:
+        response = client.messages.create(
+            model="claude-sonnet-4-20250514",
+            max_tokens=5,
+            system=(
+                "The user was offered the option to have the bot monitor a booking site "
+                "and notify them when a preferred time slot opens up. "
+                "Does this message mean they want to start monitoring? "
+                "Accept any form: 'yes monitor', 'check for me', 'watch it', "
+                "'notify me', 'да' (Russian yes), 'ja' (German yes), 'ок проверяй', etc. "
+                "Reply with ONLY one word: yes or no."
+            ),
+            messages=[{"role": "user", "content": text}]
+        )
+        answer = response.content[0].text.strip().lower()
+        return "yes" in answer
+    except Exception:
+        return False
 
 
 def find_best_time_slot(available_slots, preferred_time, preference="after", time_end=None):

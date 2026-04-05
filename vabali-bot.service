@@ -1,0 +1,25 @@
+[Unit]
+Description=Vabali Personal Penguin Telegram Bot
+After=network.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/vabali-bot
+ExecStart=/home/ubuntu/vabali-bot/venv/bin/python telegram_bot.py
+Restart=always
+RestartSec=10
+StartLimitIntervalSec=60
+StartLimitBurst=5
+
+# Environment
+EnvironmentFile=/home/ubuntu/vabali-bot/.env
+
+# Logging
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=vabali-bot
+
+[Install]
+WantedBy=multi-user.target

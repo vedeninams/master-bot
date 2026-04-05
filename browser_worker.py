@@ -29,6 +29,38 @@ from shared_browser import (
 from llm_parser import find_best_time_slot
 
 
+def click_time_slot(page, slot_time):
+    """
+    Click a time slot element by its HH:MM time string.
+    The site may use either 'Z19:40' or 'Z1940' as the element ID,
+    so we try both formats before giving up.
+    """
+    # Derive both ID variants from the normalized HH:MM time
+    with_colon = slot_time           # "19:40"
+    without_colon = slot_time.replace(":", "")  # "1940"
+
+    for id_suffix in (with_colon, without_colon):
+        slot = page.locator(f"li.zeit[id='Z{id_suffix}']").first
+        if slot.count() > 0:
+            slot.scroll_into_view_if_needed()
+            time.sleep(0.5)
+            slot.click()
+            return True
+
+    # Last resort: try clicking via JS text match
+    page.evaluate(f"""
+        const items = document.querySelectorAll('li.zeit');
+        for (const item of items) {{
+            const id = item.id;
+            if (id === 'Z{with_colon}' || id === 'Z{without_colon}') {{
+                item.click();
+                break;
+            }}
+        }}
+    """)
+    return True
+
+
 def fetch_bookings_task():
     """Fetch real bookings and print as JSON."""
     with sync_playwright() as pw:
@@ -112,11 +144,8 @@ def reschedule_task(params):
                 print(json.dumps({"error": f"No slot matching '{new_time}' ({time_preference}). Available: {slots_preview}"}))
                 return
 
-            # Click the time slot using its ID: li.zeit#Z{time}
-            slot = page.locator(f"li.zeit[id='Z{best_slot}']").first
-            slot.scroll_into_view_if_needed()
-            time.sleep(0.5)
-            slot.click()
+            # Click the time slot (tries both Z19:40 and Z1940 ID formats)
+            click_time_slot(page, best_slot)
             time.sleep(3)
 
             try:
@@ -162,7 +191,7 @@ def new_booking_task(params):
     new_year = new_date_obj.year
 
     with sync_playwright() as pw:
-        # DEBUG: change to headless=True to see the browser
+        # For local testing change to headless=False
         browser = pw.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="de-DE")
         page = context.new_page()
@@ -196,11 +225,19 @@ def new_booking_task(params):
             # --- Step 3: Select number of people ---
             time.sleep(1)
 
-            if num_people > 1:
+            if num_people >= 1:
                 try:
-                    select = page.locator("select").first
-                    select.select_option(str(num_people))
-                    time.sleep(0.5)
+                    page.evaluate(f"""
+                        () => {{
+                            const sel = document.getElementById('personenanzahlinput')
+                                     || document.querySelector('select');
+                            if (sel) {{
+                                sel.value = '{num_people}';
+                                sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            }}
+                        }}
+                    """)
+                    time.sleep(0.8)
                 except Exception as e:
                     print(json.dumps({"error": f"Could not select {num_people} people: {e}"}))
                     return
@@ -229,14 +266,9 @@ def new_booking_task(params):
                 }))
                 return
 
-            # Click the time slot
+            # Click the time slot (tries both Z19:40 and Z1940 ID formats)
             try:
-                # Click the time slot using its ID: li.zeit#Z{time}
-                # Try multiple approaches to click the time slot
-                slot = page.locator(f"li.zeit[id='Z{best_slot}']").first
-                slot.scroll_into_view_if_needed()
-                time.sleep(0.5)
-                slot.click()
+                click_time_slot(page, best_slot)
                 time.sleep(2)
             except Exception as e:
                 print(json.dumps({"error": f"Could not click time slot {best_slot}: {e}"}))
@@ -364,7 +396,7 @@ def check_slot_task(params):
     new_month = new_date_obj.month
     new_year = new_date_obj.year
 
-    # DEBUG: change to headless=True to see the browser
+    # For local testing change to headless=False
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="de-DE")
@@ -466,7 +498,7 @@ def monitor_reschedule_task(params):
     new_month = new_date_obj.month
     new_year = new_date_obj.year
 
-    # DEBUG: change to headless=True to see the browser
+    # For local testing change to headless=False
     with sync_playwright() as pw:
         browser = pw.chromium.launch(headless=True)
         context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="de-DE")
@@ -524,12 +556,8 @@ def monitor_reschedule_task(params):
                 }))
                 return
 
-            # SLOT FOUND! Click it to reschedule immediately
-            # Click the time slot using its ID: li.zeit#Z{time}
-            slot = page.locator(f"li.zeit[id='Z{best_slot}']").first
-            slot.scroll_into_view_if_needed()
-            time.sleep(0.5)
-            slot.click()
+            # SLOT FOUND! Click it to reschedule immediately (tries both Z19:40 and Z1940 ID formats)
+            click_time_slot(page, best_slot)
             time.sleep(3)
 
             try:
@@ -546,6 +574,152 @@ def monitor_reschedule_task(params):
                 "to_date": new_date,
                 "to_time": best_slot,
             }))
+
+        except Exception as e:
+            print(json.dumps({"error": str(e)}))
+        finally:
+            browser.close()
+
+
+def fetch_slots_for_reschedule_task(params):
+    """
+    Open the VERSCHIEBEN calendar for a booking and return ALL available time slots
+    for the requested date. Does NOT book anything — just reads what's there.
+    Used when the user didn't specify a time and we want to show them options.
+    """
+    booking_index = params["booking_index"]
+    new_date = params["new_date"]
+
+    new_date_obj = datetime.strptime(new_date, "%d.%m.%Y")
+    new_day = new_date_obj.day
+    new_month = new_date_obj.month
+    new_year = new_date_obj.year
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="de-DE")
+        page = context.new_page()
+        try:
+            if not login(page):
+                print(json.dumps({"error": "Login failed"}))
+                return
+
+            page.goto(MY_BOOKINGS_URL)
+            time.sleep(3)
+            page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+            time.sleep(1)
+            page.evaluate("window.scrollTo(0, 0)")
+            time.sleep(1)
+
+            verschieben_buttons = page.get_by_role("link", name=re.compile("VERSCHIEBEN")).all()
+            if not verschieben_buttons:
+                verschieben_buttons = page.locator(":text('VERSCHIEBEN')").all()
+            if not verschieben_buttons:
+                verschieben_buttons = page.get_by_text("VERSCHIEBEN").all()
+
+            if booking_index - 1 >= len(verschieben_buttons):
+                print(json.dumps({"error": f"Could not find button #{booking_index}"}))
+                return
+
+            verschieben_buttons[booking_index - 1].scroll_into_view_if_needed()
+            time.sleep(0.5)
+            verschieben_buttons[booking_index - 1].click()
+            time.sleep(2)
+
+            if not navigate_calendar_to_month(page, new_month, new_year):
+                print(json.dumps({"error": "Could not navigate calendar"}))
+                return
+
+            if not click_calendar_day(page, new_day):
+                print(json.dumps({"error": f"Could not click day {new_day}"}))
+                return
+
+            available_slots = get_available_time_slots(page)
+
+            if not available_slots:
+                print(json.dumps({"error": f"No slots available for {new_date}. Fully booked!"}))
+                return
+
+            print(json.dumps({"slots": available_slots, "date": new_date}))
+
+        except Exception as e:
+            print(json.dumps({"error": str(e)}))
+        finally:
+            browser.close()
+
+
+def fetch_slots_for_new_booking_task(params):
+    """
+    Navigate to the booking page for a given date and return ALL available time slots.
+    Does NOT complete the booking — just reads what's there.
+    Used when the user didn't specify a time and we want to show them options.
+    """
+    new_date = params["new_date"]
+    num_people = params.get("num_people", 1)
+
+    new_date_obj = datetime.strptime(new_date, "%d.%m.%Y")
+    new_day = new_date_obj.day
+    new_month = new_date_obj.month
+    new_year = new_date_obj.year
+
+    with sync_playwright() as pw:
+        browser = pw.chromium.launch(headless=True)
+        context = browser.new_context(viewport={"width": 1280, "height": 800}, locale="de-DE")
+        page = context.new_page()
+        try:
+            if not login(page):
+                print(json.dumps({"error": "Login failed"}))
+                return
+
+            try:
+                page.locator("text=/^Reservieren$/").first.click()
+                time.sleep(2)
+            except Exception:
+                page.goto(BOOKING_URL)
+                time.sleep(3)
+
+            time.sleep(2)
+
+            if not navigate_calendar_to_month(page, new_month, new_year):
+                print(json.dumps({"error": "Could not navigate calendar to target month"}))
+                return
+
+            if not click_calendar_day(page, new_day):
+                print(json.dumps({"error": f"Could not click day {new_day}"}))
+                return
+
+            time.sleep(1)
+
+            if num_people >= 1:
+                try:
+                    page.evaluate(f"""
+                        () => {{
+                            const sel = document.getElementById('personenanzahlinput')
+                                     || document.querySelector('select');
+                            if (sel) {{
+                                sel.value = '{num_people}';
+                                sel.dispatchEvent(new Event('change', {{ bubbles: true }}));
+                            }}
+                        }}
+                    """)
+                    time.sleep(0.8)
+                except Exception:
+                    pass
+
+            try:
+                page.locator("button:has-text('Weiter')").first.click()
+                time.sleep(2)
+            except Exception as e:
+                print(json.dumps({"error": f"Could not click WEITER: {e}"}))
+                return
+
+            available_slots = get_available_time_slots(page)
+
+            if not available_slots:
+                print(json.dumps({"error": f"No slots available for {new_date}. Fully booked!"}))
+                return
+
+            print(json.dumps({"slots": available_slots, "date": new_date, "num_people": num_people}))
 
         except Exception as e:
             print(json.dumps({"error": str(e)}))
@@ -585,5 +759,15 @@ if __name__ == "__main__":
             print(json.dumps({"error": "No params"}))
             sys.exit(1)
         monitor_reschedule_task(json.loads(sys.argv[2]))
+    elif task == "fetch_slots_for_reschedule":
+        if len(sys.argv) < 3:
+            print(json.dumps({"error": "No params"}))
+            sys.exit(1)
+        fetch_slots_for_reschedule_task(json.loads(sys.argv[2]))
+    elif task == "fetch_slots_for_new_booking":
+        if len(sys.argv) < 3:
+            print(json.dumps({"error": "No params"}))
+            sys.exit(1)
+        fetch_slots_for_new_booking_task(json.loads(sys.argv[2]))
     else:
         print(json.dumps({"error": f"Unknown task: {task}"}))
