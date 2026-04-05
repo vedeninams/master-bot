@@ -288,8 +288,41 @@ def new_booking_task(params):
             # "ZUR KASSE" exists both in the popup AND on the page behind it.
             # We must click the one INSIDE the popup dialog.
             try:
+                # Wait for the cart dialog to appear
+                page.wait_for_selector("#spkl-cart", timeout=15000)
+                time.sleep(1)
                 cart_dialog = page.locator("#spkl-cart")
-                cart_dialog.locator("text=/zur kasse/i").first.click()
+                # Try multiple selectors for the checkout button
+                clicked = False
+                for selector in [
+                    "text=/zur kasse/i",
+                    "a:has-text('Kasse')",
+                    "button:has-text('Kasse')",
+                    "a[href*='kasse']",
+                    ".cart-checkout",
+                ]:
+                    try:
+                        btn = cart_dialog.locator(selector).first
+                        if btn.count() > 0:
+                            btn.click()
+                            clicked = True
+                            break
+                    except Exception:
+                        continue
+                if not clicked:
+                    # JS fallback — click any link/button containing "kasse"
+                    page.evaluate("""
+                        () => {
+                            const el = document.querySelector('#spkl-cart');
+                            if (!el) return;
+                            const links = el.querySelectorAll('a, button');
+                            for (const l of links) {
+                                if (l.textContent.toLowerCase().includes('kasse')) {
+                                    l.click(); return;
+                                }
+                            }
+                        }
+                    """)
                 time.sleep(3)
             except Exception as e:
                 print(json.dumps({"error": f"Could not click ZUR KASSE: {e}"}))
