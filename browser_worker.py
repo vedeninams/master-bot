@@ -351,17 +351,21 @@ def new_booking_task(params):
             # Check the terms checkbox — MUST be done before clicking pay
             # The checkbox has id="agbcheck"
             try:
-                checkbox = page.locator("#agbcheck")
-                checkbox.scroll_into_view_if_needed()
+                # Wait for the checkbox to appear on the payment page
+                page.wait_for_selector("#agbcheck", timeout=20000)
+                time.sleep(1)
+                # Always use JS to check it — avoids visibility/interactability issues
+                page.evaluate("""
+                    () => {
+                        const cb = document.getElementById('agbcheck');
+                        if (cb && !cb.checked) {
+                            cb.checked = true;
+                            cb.dispatchEvent(new Event('change', { bubbles: true }));
+                            cb.dispatchEvent(new Event('click', { bubbles: true }));
+                        }
+                    }
+                """)
                 time.sleep(0.5)
-                if not checkbox.is_checked():
-                    checkbox.click()
-                    time.sleep(1)
-                    # Verify it got checked
-                    if not checkbox.is_checked():
-                        # Try JavaScript click as fallback
-                        page.evaluate("document.getElementById('agbcheck').click()")
-                        time.sleep(0.5)
             except Exception as e:
                 print(json.dumps({"error": f"Could not check terms: {e}"}))
                 return
