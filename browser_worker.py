@@ -284,45 +284,29 @@ def new_booking_task(params):
                 return
 
             # --- Step 6: Cart popup → click ZUR KASSE ---
-            # The cart is a <dialog id="spkl-cart"> overlay.
-            # "ZUR KASSE" exists both in the popup AND on the page behind it.
-            # We must click the one INSIDE the popup dialog.
+            # After RESERVIEREN, a cart overlay appears with a "ZUR KASSE" button.
+            # We wait for the button to appear anywhere on the page and click it.
             try:
-                # Wait for the cart dialog to appear
-                page.wait_for_selector("#spkl-cart", timeout=15000)
-                time.sleep(1)
-                cart_dialog = page.locator("#spkl-cart")
-                # Try multiple selectors for the checkout button
-                clicked = False
-                for selector in [
-                    "text=/zur kasse/i",
-                    "a:has-text('Kasse')",
-                    "button:has-text('Kasse')",
-                    "a[href*='kasse']",
-                    ".cart-checkout",
-                ]:
-                    try:
-                        btn = cart_dialog.locator(selector).first
-                        if btn.count() > 0:
-                            btn.click()
-                            clicked = True
-                            break
-                    except Exception:
-                        continue
-                if not clicked:
-                    # JS fallback — click any link/button containing "kasse"
-                    page.evaluate("""
-                        () => {
-                            const el = document.querySelector('#spkl-cart');
-                            if (!el) return;
-                            const links = el.querySelectorAll('a, button');
-                            for (const l of links) {
-                                if (l.textContent.toLowerCase().includes('kasse')) {
-                                    l.click(); return;
-                                }
-                            }
+                time.sleep(3)  # Give the cart popup time to animate in
+                # Wait for any visible element containing "kasse"
+                page.wait_for_selector(
+                    "a:has-text('Kasse'), button:has-text('Kasse'), [href*='kasse']",
+                    timeout=20000
+                )
+                time.sleep(0.5)
+                # Use JS to find and click the LAST "kasse" element (the popup one, not the page)
+                page.evaluate("""
+                    () => {
+                        const all = Array.from(document.querySelectorAll('a, button'));
+                        const matches = all.filter(el =>
+                            el.offsetParent !== null &&
+                            el.textContent.toLowerCase().includes('kasse')
+                        );
+                        if (matches.length > 0) {
+                            matches[matches.length - 1].click();
                         }
-                    """)
+                    }
+                """)
                 time.sleep(3)
             except Exception as e:
                 print(json.dumps({"error": f"Could not click ZUR KASSE: {e}"}))
